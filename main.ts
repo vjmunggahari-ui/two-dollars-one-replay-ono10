@@ -1,41 +1,48 @@
-// Two Dollars, One Replay — "completion rider + bounce scalper".
+// Two Dollars, One Replay — "momentum-filtered completion rider".
 //
 // A paper bot for agent-fun/replay/v2. It trades 10 SOL of paper money on a
 // replay of pump.fun bonding-curve events (hello, then one batch per slot,
 // one reply of orders per batch, fills landing 2 slots later). The final
-// window is fresh data this bot has never seen, so both legs below are
-// general mechanisms, not fits to particular dev coins.
+// window is fresh data this bot has never seen, so the leg below is a
+// general mechanism, not a fit to particular dev coins.
 //
-// Why these two legs: at one decision per slot with fills 2 slots later,
-// the obvious strategies lose. Buying early momentum loses: the price at
-// the trigger is usually a local top. Buying the dip loses too: most of
-// the winning bounces are intra-slot spikes no bot under this protocol can
-// ever sell into. What survives is:
-//   Leg A — completion rider (the money leg). A coin whose real SOL
-//     reserves reach 50 SOL completes often on the dev window (about 62%:
-//     33% at 30 SOL, 46% at 40, 74% at 60). Buy 0.30 SOL, exit at +50%
-//     of cost, stop at -20%, hold at most 3600 slots (~24 min). The
-//     take-profit is deliberately far: the wins are short pops on the way
-//     up, not the completion itself; tighter take-profits score worse.
-//     One buy per mint.
-//   Leg B — bounce scalper (the guardrail leg). A young coin that pumped,
-//     dumped 50% from its peak, then bounced 5% off its low. Buy the
-//     minimum that counts, 0.01 SOL, exit at +10%, stop at -5%, hold at
-//     most 300 slots (~2 min). It roughly breaks even on its own, but it
-//     is what clears the 20-distinct-mint guardrail: dozens of round
-//     trips in a 6h window against a bar of 20.
-// The legs share the 5 position slots and the cash; the first trigger to
-// fire on a mint claims it (rider first). Never more than one buy per
-// mint, never a sell the bot does not hold, never more than the free cash
-// allows. A coin is only marked decided once its buy order is actually
-// emitted — a skipped buy (cash or size cap) stays eligible.
-//
+// This is fix-2, the final fix round. Fix-1 (four variants) proved three
+// things about this window, and this version is built on exactly those
+// findings — it tests ONE different hypothesis, nothing else:
+//   1. The proven rider is kept EXACTLY: real reserves >= 50 SOL, buy
+//      0.30 SOL, FIXED take-profit +50% / stop-loss -20%, hold at most
+//      3600 slots (~24 min). Trailing exits DESTROYED the edge in fix-1
+//      (same 12 wins at 52.2% win rate, but average win collapsed from
+//      +0.125 SOL to +0.0123 because the trail sold winners at +8-25%
+//      instead of riding the reliable +50% pop). Lower triggers have no
+//      edge either (rider EV/trade -0.006..-0.010 at 30-40 SOL vs
+//      +0.0324 at 50 SOL). So: no trailing exits, no volatility-adjusted
+//      stops, no lower trigger, no diversified stakes.
+//   2. The ONLY change to the rider is Coarena's momentum filter: buy at
+//      50 SOL reserves ONLY if real reserves have risen over the prior
+//      30 slots AND have not pulled back more than 10% from their recent
+//      peak. In fix-1 the filter (same implementation, on the 50 SOL
+//      trigger) kept all 12 winners and cut one losing buy (23 buys vs
+//      the old 24) — the filter was never tested with the proven fixed
+//      exits. That is the hypothesis under test here.
+//   3. The bounce scalper is DROPPED. It was a stable -0.09..-0.13 SOL
+//      drag at an 11% win rate in every version, and it dominated the
+//      overall win-rate metric (6-7x more coins than the rider). The
+//      rider alone clears the 20-distinct-mint guardrail (23-24 coins),
+//      so the scalper is not needed for it. Removing the drag is worth
+//      ~+0.13 SOL if the rider is untouched — verified by the grade,
+//      not assumed.
 // Exits use the exact sell proceeds — tokens sold against the curve
 // (tokens * vq / (vt + tokens)), less the 95 + 30 bps curve fees and the
 // tx fee — not a linear mark, so a take-profit fires on money the bot
 // would really receive. Exits are checked every batch, whole position,
 // first trigger wins. The harness also closes a position when its curve
 // completes and flattens whatever is left when the data ends.
+//
+// Note on the stop-loss units (a real bug fix-1 found in its v1): the
+// exit check sells when proceeds <= cost * slBps / 10000, so slBps is
+// the REMAINING fraction of cost — a -20% stop is 8000, not 2000.
+// Passing the loss fraction here would read as a -80% stop.
 //
 // Deterministic: no clock, no randomness, no network — two runs on the
 // same data produce byte-identical replies.
@@ -59,22 +66,20 @@ const ELIGIBLE_TRADES = 5; // ignore a coin until it has traded a little
 const ELIGIBLE_BUY_SOL = LAMPORTS_PER_SOL; // ...and buyers spent >= 1 SOL
 const MAX_CANDIDATE_AGE_SLOTS = 100_000; // coins stay eligible ~11 hours
 
-// Leg A — completion rider.
+// Leg A — completion rider, kept exactly as proven in C4.
 const RIDER_REAL_SOL = 50n * LAMPORTS_PER_SOL; // real quote reserves trigger
 const RIDER_STAKE = (LAMPORTS_PER_SOL * 3n) / 10n; // 0.30 SOL per rider buy
 const RIDER_TP_BPS = 15_000; // exit when proceeds >= 150% of cost (+50%)
 const RIDER_SL_BPS = 8_000; // exit when proceeds <= 80% of cost (-20%)
 const RIDER_HOLD_SLOTS = 3_600; // ~24 minutes from the buy decision
 
-// Leg B — bounce scalper.
-const DIP_FALL_BPS = 5_000; // 50% below the coin's own peak price
-const DIP_BOUNCE_BPS = 500; // 5% off the low after the dip
-const DIP_BOUNCE_WINDOW_SLOTS = 600; // bounce must come within ~4 min of the dip
-const DIP_MAX_AGE_SLOTS = 2_400; // ~16 minutes after creation
-const DIP_STAKE = LAMPORTS_PER_SOL / 100n; // 0.01 SOL, the guardrail minimum
-const DIP_TP_BPS = 11_000; // exit when proceeds >= 110% of cost (+10%)
-const DIP_SL_BPS = 9_500; // exit when proceeds <= 95% of cost (-5%)
-const DIP_HOLD_SLOTS = 300; // ~2 minutes from the buy decision
+// Momentum filter (Coarena's prescription, same implementation fix-1 used
+// on the 50 SOL trigger): reserves must be rising over the prior 30 slots
+// and within 10% of their recent peak — no deep pullback.
+const MOMENTUM_SLOTS = 30;
+const MOMENTUM_MIN_HISTORY_SLOTS = 10; // need at least this much reserve history
+const MOMENTUM_SAMPLE_KEEP_SLOTS = 45; // keep samples this far back
+const PULLBACK_MAX_BPS = 1_000; // 10% pullback from peak reserves allowed
 
 /** Exit rules of the leg that bought a coin. */
 interface Leg {
@@ -84,14 +89,15 @@ interface Leg {
 }
 
 const RIDER_LEG: Leg = { tpBps: RIDER_TP_BPS, slBps: RIDER_SL_BPS, holdSlots: RIDER_HOLD_SLOTS };
-const DIP_LEG: Leg = { tpBps: DIP_TP_BPS, slBps: DIP_SL_BPS, holdSlots: DIP_HOLD_SLOTS };
+
+/** One sampled real-reserve reading, for the momentum filter. */
+interface ReserveSample {
+  slot: number;
+  reserves: bigint;
+}
 
 interface Coin {
   createdSlot: number;
-  /** Highest mark price seen since creation, scaled by PRICE_SCALE. */
-  peakPrice: bigint;
-  /** Lowest mark price seen since creation, scaled by PRICE_SCALE. */
-  lowPrice: bigint;
   trades: number;
   /** Cumulative SOL spent by buyers on this curve. */
   buyVolume: bigint;
@@ -99,14 +105,16 @@ interface Coin {
   decided: boolean;
   /** Slot the buy was decided on, for the time-cap exit. */
   buySlot: number;
-  /** The price fell DIP_FALL_BPS below its peak at some point. */
-  dipped: boolean;
-  /** Slot the dip was first flagged, for the bounce freshness window. */
-  dipSlot: number;
   /** The leg that bought it, once bought: its exit rules. */
   leg: Leg | null;
   /** Already queued in `candidates`. */
   queued: boolean;
+  /** Recent real-reserve samples (oldest first), for the momentum filter. */
+  reserveSamples: ReserveSample[];
+  /** Highest real reserves seen in the samples. */
+  peakReserves: bigint;
+  /** Slot of the latest reserve sample (one sample per slot at most). */
+  lastSampleSlot: number;
 }
 
 const coins = new Map<string, Coin>();
@@ -130,6 +138,29 @@ function sellProceeds(state: BotState, mint: string, tokens: bigint): bigint {
   return net > 0n ? net : 0n;
 }
 
+/**
+ * Reserve-momentum filter for a rider entry: real reserves must have risen
+ * over the prior MOMENTUM_SLOTS slots (against the oldest sample at or
+ * before that horizon, else the earliest sample on hand) and must sit
+ * within PULLBACK_MAX_BPS of their recent peak — no deep pullback.
+ * Needs at least MOMENTUM_MIN_HISTORY_SLOTS of sampled history.
+ */
+function momentumOk(c: Coin, nowSlot: number, reserves: bigint): boolean {
+  const s = c.reserveSamples;
+  if (s.length < 2) return false;
+  if (nowSlot - s[0].slot < MOMENTUM_MIN_HISTORY_SLOTS) return false;
+  let ref = s[0];
+  for (let i = s.length - 1; i >= 0; i--) {
+    if (s[i].slot <= nowSlot - MOMENTUM_SLOTS) {
+      ref = s[i];
+      break;
+    }
+  }
+  if (reserves <= ref.reserves) return false; // not rising over the window
+  if (reserves * 10_000n < c.peakReserves * BigInt(10_000 - PULLBACK_MAX_BPS)) return false;
+  return true;
+}
+
 await runBot({
   onBatch(state, batch: Batch) {
     const { caps } = state.hello;
@@ -139,34 +170,27 @@ await runBot({
     const orders: (BuyInput | SellInput)[] = [];
 
     // Fold this batch's events into per-coin stats. The state already holds
-    // the latest reserves; only coins that traded this batch get a
-    // peak/low refresh below. Each batch hands us its events in chain
+    // the latest reserves. Each batch hands us its events in chain
     // order, and the reply we send back is one batch of orders per slot.
-    const traded = new Set<string>();
     for (const e of batch.events) {
       if (e.event === 'CreateEvent') {
-        const vt = BigInt(e.virtual_token_reserves);
-        const vq = BigInt(e.virtual_quote_reserves);
-        const p = vt > 0n ? (vq * PRICE_SCALE) / vt : 0n;
         coins.set(e.mint, {
           createdSlot: e.slot,
-          peakPrice: p,
-          lowPrice: p,
           trades: 0,
           buyVolume: 0n,
           decided: false,
           buySlot: -1,
-          dipped: false,
-          dipSlot: -1,
           leg: null,
           queued: false,
+          reserveSamples: [],
+          peakReserves: 0n,
+          lastSampleSlot: -1,
         });
       } else if (e.event === 'TradeEvent') {
         const c = coins.get(e.mint);
         if (c === undefined) continue;
         c.trades += 1;
         if (e.is_buy) c.buyVolume += BigInt(e.sol_amount);
-        traded.add(e.mint);
         if (!c.decided && !c.queued && c.trades >= ELIGIBLE_TRADES && c.buyVolume >= ELIGIBLE_BUY_SOL) {
           c.queued = true;
           candidates.push(e.mint);
@@ -178,18 +202,23 @@ await runBot({
       }
     }
 
-    // Refresh peaks/lows for coins that traded, and flag deep dips.
-    for (const mint of traded) {
+    // Sample real reserves for every undecided candidate, one sample per
+    // slot: the momentum filter's history. Bounded to the last
+    // MOMENTUM_SAMPLE_KEEP_SLOTS slots so memory stays flat.
+    for (const mint of candidates) {
       const c = coins.get(mint);
-      if (c === undefined || c.decided) continue;
-      const p = markPrice(state, mint);
-      if (p > c.peakPrice) c.peakPrice = p;
-      if (p > 0n && p < c.lowPrice) c.lowPrice = p;
-      // A bounce only counts while the dip is fresh: a coin that dumped
-      // hours ago and sits flat is not a bounce, it is a dead coin.
-      if (p > 0n && p * 10_000n <= c.peakPrice * BigInt(10_000 - DIP_FALL_BPS)) {
-        if (!c.dipped) c.dipSlot = batch.slot;
-        c.dipped = true;
+      if (c === undefined || c.decided || c.lastSampleSlot === batch.slot) continue;
+      const curve = state.curves.get(mint);
+      if (curve === undefined) continue;
+      const r = curve.real_quote_reserves;
+      c.lastSampleSlot = batch.slot;
+      c.reserveSamples.push({ slot: batch.slot, reserves: r });
+      if (r > c.peakReserves) c.peakReserves = r;
+      while (
+        c.reserveSamples.length > 0 &&
+        batch.slot - c.reserveSamples[0].slot > MOMENTUM_SAMPLE_KEEP_SLOTS
+      ) {
+        c.reserveSamples.shift();
       }
     }
 
@@ -205,7 +234,10 @@ await runBot({
       const cost = holding.cost_lamports;
       const coin = coins.get(mint);
       const age = coin !== undefined && coin.buySlot >= 0 ? batch.slot - coin.buySlot : 0;
-      const leg = coin?.leg ?? DIP_LEG;
+      // The only leg left is the rider, with its fixed +50% / -20% exits.
+      // slBps is the REMAINING fraction of cost (8000 = -20%), never the
+      // loss fraction — see the note at the top of this file.
+      const leg = coin?.leg ?? RIDER_LEG;
       const takeProfit = proceeds * 10_000n >= cost * BigInt(leg.tpBps);
       const stopLoss = proceeds * 10_000n <= cost * BigInt(leg.slBps);
       const timedOut = coin !== undefined && coin.buySlot >= 0 && age >= leg.holdSlots;
@@ -219,7 +251,10 @@ await runBot({
       }
     }
 
-    // --- entries: completion rider first, bounce scalper second -----------
+    // --- entries: momentum-filtered completion rider only ----------------
+    // The bounce scalper is dropped in fix-2: it was a stable -0.13 SOL
+    // drag at 11% win rate in every version, and the rider alone clears
+    // the 20-distinct-mint guardrail.
     if (orders.length < caps.max_orders_per_batch && slots > 0) {
       let i = 0;
       while (i < candidates.length) {
@@ -246,28 +281,17 @@ await runBot({
           continue;
         }
         const price = markPrice(state, mint);
-        if (price <= 0n || c.peakPrice <= 0n) {
+        if (price <= 0n) {
           i += 1;
           continue;
         }
-        // Leg A: real quote reserves reached 50 SOL — likely to complete.
-        let leg: Leg | null = null;
-        let stake = 0n;
-        if (curve.real_quote_reserves >= RIDER_REAL_SOL) {
-          leg = RIDER_LEG;
-          stake = RIDER_STAKE;
-        } else if (
-          batch.slot - c.createdSlot <= DIP_MAX_AGE_SLOTS &&
-          c.dipped &&
-          c.dipSlot >= 0 &&
-          batch.slot - c.dipSlot <= DIP_BOUNCE_WINDOW_SLOTS &&
-          price * 10_000n >= c.lowPrice * BigInt(10_000 + DIP_BOUNCE_BPS)
+        // Leg A: real quote reserves reached 50 SOL AND reserve momentum
+        // confirms it (rising over the prior 30 slots, no >10% pullback
+        // from the recent peak). Proven stake and fixed exits, unchanged.
+        if (
+          curve.real_quote_reserves < RIDER_REAL_SOL ||
+          !momentumOk(c, batch.slot, curve.real_quote_reserves)
         ) {
-          // Leg B: dipped 50% from its peak, now bouncing 5% off the low.
-          leg = DIP_LEG;
-          stake = DIP_STAKE;
-        }
-        if (leg === null) {
           i += 1;
           continue;
         }
@@ -277,7 +301,7 @@ await runBot({
           i += 1;
           continue;
         }
-        const amount = cap < stake ? cap : stake;
+        const amount = cap < RIDER_STAKE ? cap : RIDER_STAKE;
         if (free < amount + tx) {
           // Cash short this batch: stay queued and try again next batch.
           i += 1;
@@ -285,7 +309,7 @@ await runBot({
         }
         c.decided = true;
         c.buySlot = batch.slot;
-        c.leg = leg;
+        c.leg = RIDER_LEG;
         candidates.splice(i, 1);
         orders.push({
           side: 'buy',
